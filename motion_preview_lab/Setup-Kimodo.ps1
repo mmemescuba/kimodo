@@ -29,7 +29,15 @@ try {
     if (!(Test-Path $py)) { Run 'python' @('-m','venv','.venv') }
     $env:Path = "$(Split-Path $py);$env:Path"
     Run $py @('-m','pip','install','--upgrade','pip','setuptools','wheel','cmake>=3.25,<4','ninja')
-    Run 'cmake' @('--version')
+    # Use the actual CMake executable, not the pip-generated Python launcher.
+    # pip's isolated build environment can hide the cmake Python package from that launcher.
+    $cmakeBin = & $py -c "from pathlib import Path; import cmake; print(Path(cmake.__file__).parent / 'data' / 'bin')"
+    if ($LASTEXITCODE -ne 0 -or !$cmakeBin) { throw 'Could not locate the real CMake executable.' }
+    $cmakeExe = Join-Path $cmakeBin 'cmake.exe'
+    if (!(Test-Path $cmakeExe)) { throw "Missing CMake executable: $cmakeExe" }
+    $env:Path = "$cmakeBin;$env:Path"
+    Run $cmakeExe @('--version')
+    Run $py @('-c',"import subprocess; subprocess.check_call(['cmake','--version'])")
     $vs = Find-VS
     if (!$vs) {
         Write-Host 'Installing Microsoft C++ Build Tools and Windows SDK. Approve the Windows installer if prompted.' -ForegroundColor Yellow
@@ -48,7 +56,8 @@ try {
         Run $py @('-m','pip','install','--upgrade','torch','torchvision','--index-url','https://download.pytorch.org/whl/cu128')
     }
     Run $py @('-c','import torch; assert torch.cuda.is_available(), "CUDA unavailable; check NVIDIA driver"; print(torch.__version__, torch.cuda.get_device_name(0))')
-    Run $py @('-m','pip','install','-e','.')
+    # Build against the already installed setuptools, wheel and native CMake.
+    Run $py @('-m','pip','install','--no-build-isolation','-e','.')
     Run $py @('-c','import kimodo; import motion_correction; print("Kimodo and MotionCorrection imported")')
     Run $py @('-m','kimodo.scripts.generate','--help')
     if ($SetupOnly) { Write-Host 'Installation verified. SetupOnly selected.' -ForegroundColor Green; return }
