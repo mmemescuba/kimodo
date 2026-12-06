@@ -45,12 +45,27 @@ try {
         $vs = Find-VS
         if (!$vs) { throw 'C++ Build Tools not detected. The installer may need a restart or an existing Visual Studio installation may need the Desktop development with C++ workload added.' }
     }
-    $major = ([version]$vs.installationVersion).Major
-    if ($major -eq 17) { $env:CMAKE_GENERATOR = 'Visual Studio 17 2022' }
-    elseif ($major -eq 16) { $env:CMAKE_GENERATOR = 'Visual Studio 16 2019' }
-    else { throw "Unsupported Visual Studio major version: $major" }
-    $env:CMAKE_GENERATOR_PLATFORM = 'x64'
-    $env:CMAKE_GENERATOR_INSTANCE = $vs.installationPath
+    # MSBuild MSB4100: an apostrophe in the Python installation path breaks
+    # its AdditionalDependencies condition. Use Ninja with MSVC instead.
+    $devCmd = Join-Path $vs.installationPath 'Common7\Tools\VsDevCmd.bat'
+    if (!(Test-Path $devCmd)) { throw "Missing Visual Studio developer command: $devCmd" }
+    $cmdLine = 'call "{0}" -arch=amd64 -host_arch=amd64 >nul && set' -f $devCmd
+    $devEnv = & $env:ComSpec /d /c $cmdLine
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the x64 MSVC build environment.' }
+    foreach ($line in $devEnv) {
+        if ($line -match '^([^=]+)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+        }
+    }
+    $env:Path = "$cmakeBin;$(Split-Path $py);$env:Path"
+    $env:CMAKE_GENERATOR = 'Ninja'
+    Remove-Item Env:CMAKE_GENERATOR_PLATFORM,Env:CMAKE_GENERATOR_INSTANCE,Env:CMAKE_GENERATOR_TOOLSET -ErrorAction SilentlyContinue
+    $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
+    $env:CC = 'cl.exe'
+    $env:CXX = 'cl.exe'
+    Get-Command cl.exe, link.exe, ninja.exe -ErrorAction Stop | Select-Object Name, Source | Format-Table -AutoSize
+    Run 'ninja.exe' @('--version')
+    Write-Host 'Building with Ninja + MSVC, bypassing MSBuild.' -ForegroundColor Green
     & $py -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
     if ($LASTEXITCODE -ne 0) {
         Run $py @('-m','pip','install','--upgrade','torch','torchvision','--index-url','https://download.pytorch.org/whl/cu128')
