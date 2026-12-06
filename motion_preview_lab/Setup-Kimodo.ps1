@@ -28,52 +28,59 @@ try {
     $py = Join-Path $Root '.venv\Scripts\python.exe'
     if (!(Test-Path $py)) { Run 'python' @('-m','venv','.venv') }
     $env:Path = "$(Split-Path $py);$env:Path"
-    Run $py @('-m','pip','install','--upgrade','pip','setuptools','wheel','cmake>=3.25,<4','ninja')
-    # Use the actual CMake executable, not the pip-generated Python launcher.
-    # pip's isolated build environment can hide the cmake Python package from that launcher.
-    $cmakeBin = & $py -c "from pathlib import Path; import cmake; print(Path(cmake.__file__).parent / 'data' / 'bin')"
-    if ($LASTEXITCODE -ne 0 -or !$cmakeBin) { throw 'Could not locate the real CMake executable.' }
-    $cmakeExe = Join-Path $cmakeBin 'cmake.exe'
-    if (!(Test-Path $cmakeExe)) { throw "Missing CMake executable: $cmakeExe" }
-    $env:Path = "$cmakeBin;$env:Path"
-    Run $cmakeExe @('--version')
-    Run $py @('-c',"import subprocess; subprocess.check_call(['cmake','--version'])")
-    $vs = Find-VS
-    if (!$vs) {
-        Write-Host 'Installing Microsoft C++ Build Tools and Windows SDK. Approve the Windows installer if prompted.' -ForegroundColor Yellow
-        Run 'winget' @('install','--id','Microsoft.VisualStudio.2022.BuildTools','--exact','--source','winget','--accept-package-agreements','--accept-source-agreements','--override','--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+    # Resume without reinstalling or rebuilding a healthy environment.
+    & $py -c "import torch; import kimodo; import motion_correction._motion_correction; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"
+    $installed = ($LASTEXITCODE -eq 0)
+    if ($installed) {
+        Write-Host 'Existing Kimodo, CUDA and native extension verified. Skipping installation.' -ForegroundColor Green
+    } else {
+        Run $py @('-m','pip','install','--upgrade','pip','setuptools','wheel','cmake>=3.25,<4','ninja')
+        # Use the actual CMake executable, not the pip-generated Python launcher.
+        # pip's isolated build environment can hide the cmake Python package from that launcher.
+        $cmakeBin = & $py -c "from pathlib import Path; import cmake; print(Path(cmake.__file__).parent / 'data' / 'bin')"
+        if ($LASTEXITCODE -ne 0 -or !$cmakeBin) { throw 'Could not locate the real CMake executable.' }
+        $cmakeExe = Join-Path $cmakeBin 'cmake.exe'
+        if (!(Test-Path $cmakeExe)) { throw "Missing CMake executable: $cmakeExe" }
+        $env:Path = "$cmakeBin;$env:Path"
+        Run $cmakeExe @('--version')
+        Run $py @('-c',"import subprocess; subprocess.check_call(['cmake','--version'])")
         $vs = Find-VS
-        if (!$vs) { throw 'C++ Build Tools not detected. The installer may need a restart or an existing Visual Studio installation may need the Desktop development with C++ workload added.' }
-    }
-    # MSBuild MSB4100: an apostrophe in the Python installation path breaks
-    # its AdditionalDependencies condition. Use Ninja with MSVC instead.
-    $devCmd = Join-Path $vs.installationPath 'Common7\Tools\VsDevCmd.bat'
-    if (!(Test-Path $devCmd)) { throw "Missing Visual Studio developer command: $devCmd" }
-    $cmdLine = 'call "{0}" -arch=amd64 -host_arch=amd64 >nul && set' -f $devCmd
-    $devEnv = & $env:ComSpec /d /c $cmdLine
-    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the x64 MSVC build environment.' }
-    foreach ($line in $devEnv) {
-        if ($line -match '^([^=]+)=(.*)$') {
-            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+        if (!$vs) {
+            Write-Host 'Installing Microsoft C++ Build Tools and Windows SDK. Approve the Windows installer if prompted.' -ForegroundColor Yellow
+            Run 'winget' @('install','--id','Microsoft.VisualStudio.2022.BuildTools','--exact','--source','winget','--accept-package-agreements','--accept-source-agreements','--override','--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+            $vs = Find-VS
+            if (!$vs) { throw 'C++ Build Tools not detected. The installer may need a restart or an existing Visual Studio installation may need the Desktop development with C++ workload added.' }
         }
+        # MSBuild MSB4100: an apostrophe in the Python installation path breaks
+        # its AdditionalDependencies condition. Use Ninja with MSVC instead.
+        $devCmd = Join-Path $vs.installationPath 'Common7\Tools\VsDevCmd.bat'
+        if (!(Test-Path $devCmd)) { throw "Missing Visual Studio developer command: $devCmd" }
+        $cmdLine = 'call "{0}" -arch=amd64 -host_arch=amd64 >nul && set' -f $devCmd
+        $devEnv = & $env:ComSpec /d /c $cmdLine
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the x64 MSVC build environment.' }
+        foreach ($line in $devEnv) {
+            if ($line -match '^([^=]+)=(.*)$') {
+                [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+        }
+        $env:Path = "$cmakeBin;$(Split-Path $py);$env:Path"
+        $env:CMAKE_GENERATOR = 'Ninja'
+        Remove-Item Env:CMAKE_GENERATOR_PLATFORM,Env:CMAKE_GENERATOR_INSTANCE,Env:CMAKE_GENERATOR_TOOLSET -ErrorAction SilentlyContinue
+        $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
+        $env:CC = 'cl.exe'
+        $env:CXX = 'cl.exe'
+        Get-Command cl.exe, link.exe, ninja.exe -ErrorAction Stop | Select-Object Name, Source | Format-Table -AutoSize
+        Run 'ninja.exe' @('--version')
+        Write-Host 'Building with Ninja + MSVC, bypassing MSBuild.' -ForegroundColor Green
+        & $py -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
+        if ($LASTEXITCODE -ne 0) {
+            Run $py @('-m','pip','install','--upgrade','torch','torchvision','--index-url','https://download.pytorch.org/whl/cu128')
+        }
+        Run $py @('-c','import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))')
+        # Build against the already installed setuptools, wheel and native CMake.
+        Run $py @('-m','pip','install','--no-build-isolation','-e','.')
+        Run $py @('-c','import kimodo; import motion_correction._motion_correction; print(kimodo.__file__)')
     }
-    $env:Path = "$cmakeBin;$(Split-Path $py);$env:Path"
-    $env:CMAKE_GENERATOR = 'Ninja'
-    Remove-Item Env:CMAKE_GENERATOR_PLATFORM,Env:CMAKE_GENERATOR_INSTANCE,Env:CMAKE_GENERATOR_TOOLSET -ErrorAction SilentlyContinue
-    $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
-    $env:CC = 'cl.exe'
-    $env:CXX = 'cl.exe'
-    Get-Command cl.exe, link.exe, ninja.exe -ErrorAction Stop | Select-Object Name, Source | Format-Table -AutoSize
-    Run 'ninja.exe' @('--version')
-    Write-Host 'Building with Ninja + MSVC, bypassing MSBuild.' -ForegroundColor Green
-    & $py -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
-    if ($LASTEXITCODE -ne 0) {
-        Run $py @('-m','pip','install','--upgrade','torch','torchvision','--index-url','https://download.pytorch.org/whl/cu128')
-    }
-    Run $py @('-c','import torch; assert torch.cuda.is_available(), "CUDA unavailable; check NVIDIA driver"; print(torch.__version__, torch.cuda.get_device_name(0))')
-    # Build against the already installed setuptools, wheel and native CMake.
-    Run $py @('-m','pip','install','--no-build-isolation','-e','.')
-    Run $py @('-c','import kimodo; import motion_correction; print("Kimodo and MotionCorrection imported")')
     Run $py @('-m','kimodo.scripts.generate','--help')
     if ($SetupOnly) { Write-Host 'Installation verified. SetupOnly selected.' -ForegroundColor Green; return }
     $hf = Join-Path $Root '.venv\Scripts\hf.exe'
